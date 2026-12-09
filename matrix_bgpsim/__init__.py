@@ -577,6 +577,9 @@ class RMatrix:
         next_hop = torch.full(shape, -1, dtype=torch.int32,
                         device=device, requires_grad=False).t() if save_next_hop else None
 
+        # Reuse tmp2 for the comparison after all columns have been updated.
+        changed = tmp2.view(torch.bool).t()
+
         # initialize state and link matrices
         with torch.no_grad():
             state.fill_diagonal_(0b11_111111)
@@ -599,6 +602,7 @@ class RMatrix:
             torch.bitwise_and(tmp0, tmp1, out=tmp0)
             torch.bitwise_or(tmp1, state, out=tmp1)
 
+        # Once a column of tmp0 has been read, it can hold the new routes.
         if save_next_hop:
             def iterate():
                 pre_update()
@@ -608,9 +612,9 @@ class RMatrix:
                     torch.bitwise_or(tmp2, tmp3, out=tmp2)
 
                     max_vals, max_idx = torch.max(tmp2, dim=1)
-                    state[:, j] = max_vals.sub_(1)
+                    tmp0[:, j] = max_vals.sub_(1)
                     next_hop[:, j] = max_idx
-                state.fill_diagonal_(0b11_111111)
+                tmp0.fill_diagonal_(0b11_111111)
                 # TODO (future): add batch processing for this iteration,
                 # and automatically estimate batch size by available memory
         else:
@@ -620,21 +624,22 @@ class RMatrix:
                     torch.bitwise_and(link1, tmp0[:, j], out=tmp2)
                     torch.bitwise_and(link2, tmp1[:, j], out=tmp3)
                     torch.bitwise_or(tmp2, tmp3, out=tmp2)
-                    state[:, j] = torch.max(tmp2, dim=1)[0].sub_(1)
-                state.fill_diagonal_(0b11_111111)
+                    tmp0[:, j] = torch.max(tmp2, dim=1)[0].sub_(1)
+                tmp0.fill_diagonal_(0b11_111111)
 
         def runner():
+            nonlocal state, tmp0
             with torch.no_grad():
-                prev_hash = torch.sum(state, dtype=torch.int64)
                 for it in range(max_iter):
                     iterate()
-                    new_hash = torch.sum(state, dtype=torch.int64)
                     print(f"Iteration {it+1} completed")
-                    if torch.equal(new_hash, prev_hash): # early stop
+                    torch.ne(state, tmp0, out=changed)
+                    if not torch.any(changed).item():
                         break
-                    prev_hash = new_hash
+                    state, tmp0 = tmp0, state
                 if next_hop is not None:
                     next_hop[state <= 0b00_111111] = -1
+                    next_hop.fill_diagonal_(-1) # no next hop to itself, same as CPU backend
                 # TODO (future): write a custom CUDA kernel to reduce the mask tensor here
                 # TODO (future): fine-grained early stop mechanism
             return state.cpu().numpy(), next_hop.cpu().numpy() if next_hop is not None else None
@@ -672,6 +677,9 @@ class RMatrix:
 
             next_hop = cp.full(shape, -1, dtype=cp.int32).T if save_next_hop else None
 
+            # Reuse tmp2 for the comparison after all columns have been updated.
+            changed = tmp2.view(cp.bool_).T
+
             # initialize state and link matrices
             cp.fill_diagonal(state, 0b11_111111)
             for i, ngbrs in enumerate(idx2ngbrs):
@@ -693,6 +701,7 @@ class RMatrix:
                 cp.bitwise_and(tmp0, tmp1, out=tmp0)
                 cp.bitwise_or(tmp1, state, out=tmp1)
 
+            # Once a column of tmp0 has been read, it can hold the new routes.
             if save_next_hop:
                 def iterate():
                     pre_update()
@@ -701,9 +710,9 @@ class RMatrix:
                         cp.bitwise_and(link2, tmp1[:, j], out=tmp3)
                         cp.bitwise_or(tmp2, tmp3, out=tmp2)
 
-                        state[:, j] = cp.max(tmp2, axis=1) - 1
+                        tmp0[:, j] = cp.max(tmp2, axis=1) - 1
                         next_hop[:, j] = cp.argmax(tmp2, axis=1)
-                    cp.fill_diagonal(state, 0b11_111111)
+                    cp.fill_diagonal(tmp0, 0b11_111111)
             else:
                 def iterate():
                     pre_update()
@@ -711,20 +720,21 @@ class RMatrix:
                         cp.bitwise_and(link1, tmp0[:, j], out=tmp2)
                         cp.bitwise_and(link2, tmp1[:, j], out=tmp3)
                         cp.bitwise_or(tmp2, tmp3, out=tmp2)
-                        state[:, j] = cp.max(tmp2, axis=1) - 1
-                    cp.fill_diagonal(state, 0b11_111111)
+                        tmp0[:, j] = cp.max(tmp2, axis=1) - 1
+                    cp.fill_diagonal(tmp0, 0b11_111111)
 
             def runner():
-                prev_hash = cp.sum(state, dtype=cp.int64)
+                nonlocal state, tmp0
                 for it in range(max_iter):
                     iterate()
-                    new_hash = cp.sum(state, dtype=cp.int64)
                     print(f"Iteration {it+1} completed")
-                    if cp.array_equal(new_hash, prev_hash):  # early stop
+                    cp.not_equal(state, tmp0, out=changed)
+                    if not cp.any(changed).item():
                         break
-                    prev_hash = new_hash
+                    state, tmp0 = tmp0, state
                 if next_hop is not None:
                     next_hop[state <= 0b00_111111] = -1
+                    cp.fill_diagonal(next_hop, -1) # no next hop to itself, same as CPU backend
                 return state.get(), next_hop.get() if next_hop is not None else None
 
             return runner
