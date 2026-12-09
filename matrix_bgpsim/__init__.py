@@ -576,8 +576,8 @@ class RMatrix:
         next_hop = torch.full(shape, -1, dtype=torch.int32,
                         device=device, requires_grad=False).t() if save_next_hop else None
 
-        # whether any route has changed in the current iteration
-        changed = torch.zeros((), dtype=torch.bool, device=device)
+        # Reuse tmp2 for the comparison after all columns have been updated.
+        changed = tmp2.view(torch.bool).t()
 
         # initialize state and link matrices
         with torch.no_grad():
@@ -601,47 +601,41 @@ class RMatrix:
             torch.bitwise_and(tmp0, tmp1, out=tmp0)
             torch.bitwise_or(tmp1, state, out=tmp1)
 
-        # write the new routes of column j into state and record if any changed
-        def update_column(j, new_col):
-            new_col[j] = 0b11_111111 # self-pointing route
-            torch.logical_or(changed, torch.any(state[:, j] != new_col), out=changed)
-            state[:, j] = new_col
-
+        # Once a column of tmp0 has been read, it can hold the new routes.
         if save_next_hop:
             def iterate():
                 pre_update()
-                changed.fill_(False)
                 for j in range(state.size(1)):
                     torch.bitwise_and(link1, tmp0[:, j], out=tmp2)
                     torch.bitwise_and(link2, tmp1[:, j], out=tmp3)
                     torch.bitwise_or(tmp2, tmp3, out=tmp2)
 
                     max_vals, max_idx = torch.max(tmp2, dim=1)
-                    update_column(j, max_vals.sub_(1))
+                    tmp0[:, j] = max_vals.sub_(1)
                     next_hop[:, j] = max_idx
-                state.fill_diagonal_(0b11_111111)
+                tmp0.fill_diagonal_(0b11_111111)
                 # TODO (future): add batch processing for this iteration,
                 # and automatically estimate batch size by available memory
         else:
             def iterate():
                 pre_update()
-                changed.fill_(False)
                 for j in range(state.size(1)):
                     torch.bitwise_and(link1, tmp0[:, j], out=tmp2)
                     torch.bitwise_and(link2, tmp1[:, j], out=tmp3)
                     torch.bitwise_or(tmp2, tmp3, out=tmp2)
-                    update_column(j, torch.max(tmp2, dim=1)[0].sub_(1))
-                state.fill_diagonal_(0b11_111111)
+                    tmp0[:, j] = torch.max(tmp2, dim=1)[0].sub_(1)
+                tmp0.fill_diagonal_(0b11_111111)
 
         def runner():
+            nonlocal state, tmp0
             with torch.no_grad():
                 for it in range(max_iter):
                     iterate()
                     print(f"Iteration {it+1} completed")
-                    # early stop only when no route has changed, since route
-                    # values can go both up and down within one iteration
-                    if not changed.item():
+                    torch.ne(state, tmp0, out=changed)
+                    if not torch.any(changed).item():
                         break
+                    state, tmp0 = tmp0, state
                 if next_hop is not None:
                     next_hop[state <= 0b00_111111] = -1
                     next_hop.fill_diagonal_(-1) # no next hop to itself, same as CPU backend
@@ -682,8 +676,8 @@ class RMatrix:
 
             next_hop = cp.full(shape, -1, dtype=cp.int32).T if save_next_hop else None
 
-            # whether any route has changed in the current iteration
-            changed = cp.zeros((), dtype=cp.bool_)
+            # Reuse tmp2 for the comparison after all columns have been updated.
+            changed = tmp2.view(cp.bool_).T
 
             # initialize state and link matrices
             cp.fill_diagonal(state, 0b11_111111)
@@ -706,43 +700,37 @@ class RMatrix:
                 cp.bitwise_and(tmp0, tmp1, out=tmp0)
                 cp.bitwise_or(tmp1, state, out=tmp1)
 
-            # write the new routes of column j into state and record if any changed
-            def update_column(j, new_col):
-                new_col[j] = 0b11_111111 # self-pointing route
-                cp.logical_or(changed, cp.any(state[:, j] != new_col), out=changed)
-                state[:, j] = new_col
-
+            # Once a column of tmp0 has been read, it can hold the new routes.
             if save_next_hop:
                 def iterate():
                     pre_update()
-                    changed.fill(False)
                     for j in range(state.shape[1]):
                         cp.bitwise_and(link1, tmp0[:, j], out=tmp2)
                         cp.bitwise_and(link2, tmp1[:, j], out=tmp3)
                         cp.bitwise_or(tmp2, tmp3, out=tmp2)
 
-                        update_column(j, cp.max(tmp2, axis=1) - 1)
+                        tmp0[:, j] = cp.max(tmp2, axis=1) - 1
                         next_hop[:, j] = cp.argmax(tmp2, axis=1)
-                    cp.fill_diagonal(state, 0b11_111111)
+                    cp.fill_diagonal(tmp0, 0b11_111111)
             else:
                 def iterate():
                     pre_update()
-                    changed.fill(False)
                     for j in range(state.shape[1]):
                         cp.bitwise_and(link1, tmp0[:, j], out=tmp2)
                         cp.bitwise_and(link2, tmp1[:, j], out=tmp3)
                         cp.bitwise_or(tmp2, tmp3, out=tmp2)
-                        update_column(j, cp.max(tmp2, axis=1) - 1)
-                    cp.fill_diagonal(state, 0b11_111111)
+                        tmp0[:, j] = cp.max(tmp2, axis=1) - 1
+                    cp.fill_diagonal(tmp0, 0b11_111111)
 
             def runner():
+                nonlocal state, tmp0
                 for it in range(max_iter):
                     iterate()
                     print(f"Iteration {it+1} completed")
-                    # early stop only when no route has changed, since route
-                    # values can go both up and down within one iteration
-                    if not changed.item():
+                    cp.not_equal(state, tmp0, out=changed)
+                    if not cp.any(changed).item():
                         break
+                    state, tmp0 = tmp0, state
                 if next_hop is not None:
                     next_hop[state <= 0b00_111111] = -1
                     cp.fill_diagonal(next_hop, -1) # no next hop to itself, same as CPU backend
